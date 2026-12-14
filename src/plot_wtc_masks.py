@@ -12,6 +12,7 @@ import argparse
 import fnmatch
 import re
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 
 import cartopy.crs as ccrs
@@ -65,6 +66,36 @@ def _decode(value):
     if isinstance(value, bytes):
         return value.decode("utf8")
     return value
+
+
+def obstacle_file_date(path):
+    """
+    Parse the date from an obstacle data file name, following symbolic links.
+
+    Supports e.g. 'ef_efin_area1_obstdata_21_jan_2027.csv', 'LFV_OBSTACLE_DATASET_AREA1_20260122.csv',
+    'ESTONIA_AREA_1_OBSTACLE_22012026.xls' and '20260122_Obstacles_Norway_Area1_CRC_349D2094.xml'.
+
+    Returns:
+        tuple: (resolved file name, datetime.date or None)
+    """
+    name = Path(path).resolve().name
+    # 21_jan_2027, 16_APR_2026, _2_nov_2023
+    m = re.search(r"(\d{1,2})_([A-Za-z]{3})_(\d{4})", name)
+    if m:
+        try:
+            return name, datetime.strptime(f"{m[1]} {m[2].title()} {m[3]}", "%d %b %Y").date()
+        except ValueError:
+            pass
+    # 8-digit dates: YYYYMMDD or DDMMYYYY
+    for digits in re.findall(r"(?<!\d)(\d{8})(?!\d)", name):
+        for fmt in ("%Y%m%d", "%d%m%Y"):
+            try:
+                d = datetime.strptime(digits, fmt).date()
+            except ValueError:
+                continue
+            if 2000 <= d.year <= 2100:
+                return name, d
+    return name, None
 
 
 def task_group(task):
@@ -182,7 +213,7 @@ def map_extent(radars, map_proj, margin=0.03):
     return [xs.min() - margin * dx, xs.max() + margin * dx, ys.min() - margin * dy, ys.max() + margin * dy]
 
 
-def plot_task_group(group, radar_masks, radars, turbine_lonlat, map_proj, outpath):
+def plot_task_group(group, radar_masks, radars, turbine_lonlat, map_proj, outpath, obstacle_info=None):
     """
     Plot masks of one task group for all radars on one map.
 
@@ -193,6 +224,7 @@ def plot_task_group(group, radar_masks, radars, turbine_lonlat, map_proj, outpat
         turbine_lonlat: Array of shape (n_turbines, 2) with [lon, lat]
         map_proj: cartopy projection of the map
         outpath: Output file path
+        obstacle_info: Optional text about the obstacle data, shown under the title
     """
     # extent = map_extent(radars, map_proj)
     extent = [-208000.000, 1072000.000, 6390000.000, 7926000.000]
@@ -267,7 +299,10 @@ def plot_task_group(group, radar_masks, radars, turbine_lonlat, map_proj, outpat
     gl.top_labels = gl.right_labels = False
     gl.xlabel_style = gl.ylabel_style = {"size": 8}
 
-    ax.set_title(f"Wind turbine masks {group}", fontsize=14)
+    title = f"Wind turbine masks {group}"
+    if obstacle_info:
+        title += f"\n{obstacle_info}"
+    ax.set_title(title, fontsize=14)
     handles = [Line2D([], [], color=r["color"], lw=1.5, label=f"{name} mask") for name, r in radars.items()]
     handles += [
         Line2D([], [], marker="^", ls="none", color=TURBINE_COLOR, ms=5, label="Wind turbine"),
@@ -343,6 +378,13 @@ if __name__ == "__main__":
         raise ValueError(f"Unsupported country: {country}")
     turbine_lonlatalt = TURBINE_LOADERS[country](config["wind_turbine_list"], skip_rows=args.num_skip_rows)
     print(f"Loaded {len(turbine_lonlatalt)} wind turbines from {config['wind_turbine_list']}")
+    obstacle_name, obstacle_date = obstacle_file_date(config["wind_turbine_list"])
+    if obstacle_date is not None:
+        obstacle_info = f"Obstacle data {obstacle_date:%Y-%m-%d}"
+    else:
+        print(f"Could not parse date from obstacle file name {obstacle_name}")
+        obstacle_info = f"Obstacle data {obstacle_name}"
+    print(obstacle_info)
 
     if args.mask_files is not None:
         mask_files = {Path(p).stem.split("_")[0]: Path(p) for p in args.mask_files}
@@ -422,5 +464,7 @@ if __name__ == "__main__":
         for members in radar_masks.values():
             members.sort(key=lambda m: m["task"])
         outpath = outdir / f"wtc_masks_{group.replace('*', 'X')}.png"
-        plot_task_group(group, radar_masks, radars, turbine_lonlatalt[:, :2], map_proj, outpath)
+        plot_task_group(
+            group, radar_masks, radars, turbine_lonlatalt[:, :2], map_proj, outpath, obstacle_info=obstacle_info
+        )
         print(f"Wrote {outpath}")
